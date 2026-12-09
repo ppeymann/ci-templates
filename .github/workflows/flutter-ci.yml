@@ -1,0 +1,110 @@
+name: Flutter prepare, test and build
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Flutter app directory in the caller repository
+        type: string
+        default: '.'
+      flutter-version:
+        description: Stable Flutter version to install
+        type: string
+        required: true
+
+# CI only: no deployment, signing secrets, or release jobs.
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: ${{ inputs.flutter-version }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: ${{ inputs.working-directory }}
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze --no-pub
+
+  test:
+    name: Test
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test --no-pub
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            runner: ubuntu-latest
+          - platform: ios
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Generate the missing native host in CI
+        env:
+          TARGET: ${{ matrix.platform }}
+        run: |
+          if [[ ! -d "$TARGET" ]]; then
+            scratch="$(mktemp -d "$RUNNER_TEMP/orvex-host.XXXXXX")"
+            flutter create --no-pub --empty --platforms="$TARGET" \
+              --project-name=orvex --org=com.orvex "$scratch"
+            cp -R "$scratch/$TARGET" "$TARGET"
+          fi
+          flutter pub get
+      - name: Build the demo
+        env:
+          TARGET: ${{ matrix.platform }}
+        run: |
+          if [[ "$TARGET" == android ]]; then
+            flutter build apk --debug --no-pub
+            test -s build/app/outputs/flutter-apk/app-debug.apk
+          else
+            flutter build ios --simulator --debug --no-codesign --no-pub
+            test -d build/ios/iphonesimulator/Runner.app
+          fi
