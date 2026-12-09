@@ -12,6 +12,15 @@ on:
         type: string
         required: true
 
+      project-name:
+        description: Dart package name used to generate a missing platform host
+        type: string
+        required: true
+      organization:
+        description: Reverse DNS organization for generated native hosts
+        type: string
+        default: com.example
+
 # CI only: no deployment, signing secrets, or release jobs.
 permissions:
   contents: read
@@ -89,11 +98,13 @@ jobs:
       - name: Generate the missing native host in CI
         env:
           TARGET: ${{ matrix.platform }}
+          PROJECT_NAME: ${{ inputs.project-name }}
+          ORGANIZATION: ${{ inputs.organization }}
         run: |
           if [[ ! -d "$TARGET" ]]; then
-            scratch="$(mktemp -d "$RUNNER_TEMP/orvex-host.XXXXXX")"
+            scratch="$(mktemp -d "$RUNNER_TEMP/flutter-host.XXXXXX")"
             flutter create --no-pub --empty --platforms="$TARGET" \
-              --project-name=orvex --org=com.orvex "$scratch"
+              --project-name="$PROJECT_NAME" --org="$ORGANIZATION" "$scratch"
             cp -R "$scratch/$TARGET" "$TARGET"
           fi
           flutter pub get
