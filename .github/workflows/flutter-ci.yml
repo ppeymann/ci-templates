@@ -20,6 +20,10 @@ on:
         description: Reverse DNS organization for generated native hosts
         type: string
         default: com.example
+      android-demo-smoke:
+        description: Build Android only, verify emulator launch, and retain the debug APK
+        type: boolean
+        default: false
 
 # CI only: no deployment, signing secrets, or release jobs.
 permissions:
@@ -78,11 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: android
-            runner: ubuntu-latest
-          - platform: ios
-            runner: macos-15
+        include: ${{ fromJSON(inputs.android-demo-smoke && '[{"platform":"android","runner":"ubuntu-latest"}]' || '[{"platform":"android","runner":"ubuntu-latest"},{"platform":"ios","runner":"macos-15"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -125,3 +125,47 @@ jobs:
             flutter build ios --simulator --debug --no-codesign --no-pub
             test -d build/ios/iphonesimulator/Runner.app
           fi
+
+      - name: Enable KVM for the Android emulator
+        if: inputs.android-demo-smoke && matrix.platform == 'android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install and launch the debug APK on Android
+        if: inputs.android-demo-smoke && matrix.platform == 'android'
+        uses: reactivecircus/android-emulator-runner@1dcd0090116d15e7c562f8db72807de5e036a4ed # v2.34.0
+        env:
+          APP_DIRECTORY: ${{ inputs.working-directory }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-boot-timeout: 360
+          script: |
+            set -euo pipefail
+            apk="$GITHUB_WORKSPACE/$APP_DIRECTORY/build/app/outputs/flutter-apk/app-debug.apk"
+            aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort | tail -n 1)"
+            test -n "$aapt"
+            package="$("$aapt" dump badging "$apk" | awk -F"'" '/^package: name=/{print $2}')"
+            test -n "$package"
+            adb install -r "$apk"
+            activity="$(adb shell cmd package resolve-activity --brief "$package" | tr -d '\r' | tail -n 1)"
+            [[ "$activity" == "$package/"* ]]
+            adb shell am start -W -n "$activity" | tee /tmp/orvex-android-launch.log
+            grep -q '^Status: ok' /tmp/orvex-android-launch.log
+            sleep 5
+            adb shell pidof "$package"
+            adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" | grep -F "$package/"
+            adb exec-out screencap -p > "$GITHUB_WORKSPACE/$APP_DIRECTORY/android-launch.png"
+      - name: Save the installable Android demo
+        if: inputs.android-demo-smoke && matrix.platform == 'android'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: orvex-android-demo
+          path: |
+            ${{ inputs.working-directory }}/build/app/outputs/flutter-apk/app-debug.apk
+            ${{ inputs.working-directory }}/android-launch.png
+          if-no-files-found: error
+          retention-days: 7
