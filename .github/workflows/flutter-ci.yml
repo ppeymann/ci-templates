@@ -31,7 +31,6 @@ env:
 defaults:
   run:
     shell: bash
-    working-directory: ${{ inputs.working-directory }}
 
 jobs:
   prepare:
@@ -47,9 +46,12 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter pub get
-      - run: dart format --output=none --set-exit-if-changed lib test
-      - run: flutter analyze --no-pub
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter pub get
+      - working-directory: ${{ inputs.working-directory }}
+        run: dart format --output=none --set-exit-if-changed lib test
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter analyze --no-pub
 
   test:
     name: Test
@@ -65,8 +67,10 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter pub get
-      - run: flutter test --no-pub
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter pub get
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter test --no-pub
 
   build:
     name: Build (${{ matrix.platform }})
@@ -100,6 +104,7 @@ jobs:
           TARGET: ${{ matrix.platform }}
           PROJECT_NAME: ${{ inputs.project-name }}
           ORGANIZATION: ${{ inputs.organization }}
+        working-directory: ${{ inputs.working-directory }}
         run: |
           if [[ ! -d "$TARGET" ]]; then
             scratch="$(mktemp -d "$RUNNER_TEMP/flutter-host.XXXXXX")"
@@ -111,6 +116,7 @@ jobs:
       - name: Build the demo
         env:
           TARGET: ${{ matrix.platform }}
+        working-directory: ${{ inputs.working-directory }}
         run: |
           if [[ "$TARGET" == android ]]; then
             flutter build apk --debug --no-pub
