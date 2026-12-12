@@ -24,6 +24,10 @@ on:
         description: Build Android only, verify emulator launch, and retain the debug APK
         type: boolean
         default: false
+      android-apk-source-run:
+        description: Optional same-repository CI run whose Android demo APK should be retested
+        type: string
+        default: ''
       android-resource-overlay:
         description: Optional Android resource directory relative to the Flutter app
         type: string
@@ -32,6 +36,7 @@ on:
 # CI only: no deployment, signing secrets, or release jobs.
 permissions:
   contents: read
+  actions: read
 
 env:
   FLUTTER_VERSION: ${{ inputs.flutter-version }}
@@ -83,6 +88,7 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     needs: test
+    if: inputs.android-apk-source-run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -103,14 +109,6 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - name: Free disk space for the Android emulator
-        if: inputs.android-demo-smoke && matrix.platform == 'android'
-        run: |
-          df -h "$RUNNER_TEMP"
-          # This runs only on the disposable hosted Android runner. Keep Java,
-          # Flutter, the Android SDK, and their caches intact.
-          sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          df -h "$RUNNER_TEMP"
       - name: Generate the missing native host in CI
         env:
           TARGET: ${{ matrix.platform }}
@@ -154,18 +152,71 @@ jobs:
           path: ${{ inputs.working-directory }}/build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
           retention-days: 7
+  android-smoke:
+    name: Android launch (existing APK)
+    needs: [test, build]
+    if: >-
+      ${{ !cancelled() && inputs.android-demo-smoke && needs.test.result == 'success' &&
+          (needs.build.result == 'success' ||
+           (inputs.android-apk-source-run != '' && needs.build.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check out app sources for APK provenance
+        if: inputs.android-apk-source-run != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the previous run built the same app sources
+        if: inputs.android-apk-source-run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.android-apk-source-run }}
+          APP_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          source_sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq .head_sha)"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$APP_DIRECTORY" == . ]]; then APP_DIRECTORY=""; fi
+          source_tree="$(git rev-parse --verify "$source_sha:${APP_DIRECTORY%/}")"
+          current_tree="$(git rev-parse --verify "HEAD:${APP_DIRECTORY%/}")"
+          if [[ "$source_tree" != "$current_tree" ]]; then
+            echo "The reusable APK was built from different app sources." >&2
+            exit 1
+          fi
+          echo "App tree matches APK source run $SOURCE_RUN: $current_tree"
+      - name: Download the prior Android APK
+        if: inputs.android-apk-source-run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.android-apk-source-run }}
+          name: orvex-android-demo
+          path: ${{ runner.temp }}/orvex-apk
+      - name: Download the Android APK from this run
+        if: inputs.android-apk-source-run == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: orvex-android-demo
+          path: ${{ runner.temp }}/orvex-apk
+      - name: Free disk space for the Android emulator
+        run: |
+          df -h "$RUNNER_TEMP"
+          # Run only on a disposable GitHub-hosted runner.
+          sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h "$RUNNER_TEMP"
       - name: Enable KVM for the Android emulator
-        if: inputs.android-demo-smoke && matrix.platform == 'android'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Prepare the Android launch check
-        if: inputs.android-demo-smoke && matrix.platform == 'android'
         run: |
           cat > "$RUNNER_TEMP/orvex-android-smoke.sh" <<'BASH'
           set -euo pipefail
-          apk="$GITHUB_WORKSPACE/$APP_DIRECTORY/build/app/outputs/flutter-apk/app-debug.apk"
+          apk="$RUNNER_TEMP/orvex-apk/app-debug.apk"
+          test -s "$apk"
           aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort | tail -n 1)"
           test -n "$aapt"
           package="$("$aapt" dump badging "$apk" | awk -F"'" '/^package: name=/{print $2}')"
@@ -180,11 +231,22 @@ jobs:
           is_foreground() {
             local activities windows
             activities="$(adb shell dumpsys activity activities)"
-            windows="$(adb shell dumpsys window windows)"
+            windows="$(adb shell dumpsys window displays)"
             adb shell pidof "$package" >/dev/null &&
-              grep -E "mResumedActivity|topResumedActivity" <<< "$activities" | grep -F "$package/" &&
-              grep -E "mCurrentFocus" <<< "$windows" | grep -F "$package/"
+              grep -E "mResumedActivity|topResumedActivity" <<< "$activities" | grep -F "$activity" >/dev/null &&
+              grep -E "mCurrentFocus" <<< "$windows" | grep -F "$package/" >/dev/null
           }
+          diagnostics() {
+            local rc=$?
+            if [[ "$rc" != 0 ]]; then
+              adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" || true
+              adb shell dumpsys window displays | grep -E "mCurrentFocus|mFocusedApp" || true
+              adb logcat -b crash -d -t 100 || true
+            fi
+            adb exec-out screencap -p > "$RUNNER_TEMP/android-launch.png" || true
+            exit "$rc"
+          }
+          trap diagnostics EXIT
           launched=0
           for attempt in $(seq 1 30); do
             if is_foreground; then
@@ -194,9 +256,6 @@ jobs:
             sleep 2
           done
           if [[ "$launched" != 1 ]]; then
-            adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" || true
-            adb shell dumpsys window windows | grep -E "mCurrentFocus" || true
-            adb logcat -b crash -d -t 100
             echo "The Android app did not become the focused activity within the launch window." >&2
             exit 1
           fi
@@ -207,13 +266,10 @@ jobs:
             printf '%s\n' "$crash_log" >&2
             exit 1
           fi
-          adb exec-out screencap -p > "$GITHUB_WORKSPACE/$APP_DIRECTORY/android-launch.png"
+          echo "Android launch verified: $activity owns window focus and survived the startup check."
           BASH
       - name: Install and launch the debug APK on Android
-        if: inputs.android-demo-smoke && matrix.platform == 'android'
         uses: reactivecircus/android-emulator-runner@1dcd0090116d15e7c562f8db72807de5e036a4ed # v2.34.0
-        env:
-          APP_DIRECTORY: ${{ inputs.working-directory }}
         with:
           api-level: 35
           target: google_apis
@@ -222,10 +278,10 @@ jobs:
           emulator-boot-timeout: 360
           script: bash "$RUNNER_TEMP/orvex-android-smoke.sh"
       - name: Save the Android launch screenshot
-        if: inputs.android-demo-smoke && matrix.platform == 'android'
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: orvex-android-launch
-          path: ${{ inputs.working-directory }}/android-launch.png
-          if-no-files-found: error
+          path: ${{ runner.temp }}/android-launch.png
+          if-no-files-found: ignore
           retention-days: 7
