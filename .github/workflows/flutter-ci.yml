@@ -1,0 +1,287 @@
+name: Flutter prepare, test and build
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Flutter app directory in the caller repository
+        type: string
+        default: '.'
+      flutter-version:
+        description: Stable Flutter version to install
+        type: string
+        required: true
+
+      project-name:
+        description: Dart package name used to generate a missing platform host
+        type: string
+        required: true
+      organization:
+        description: Reverse DNS organization for generated native hosts
+        type: string
+        default: com.example
+      android-demo-smoke:
+        description: Build Android only, verify emulator launch, and retain the debug APK
+        type: boolean
+        default: false
+      android-apk-source-run:
+        description: Optional same-repository CI run whose Android demo APK should be retested
+        type: string
+        default: ''
+      android-resource-overlay:
+        description: Optional Android resource directory relative to the Flutter app
+        type: string
+        default: ''
+
+# CI only: no deployment, signing secrets, or release jobs.
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FLUTTER_VERSION: ${{ inputs.flutter-version }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter pub get
+      - working-directory: ${{ inputs.working-directory }}
+        run: dart format --output=none --set-exit-if-changed lib test
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter analyze --no-pub
+
+  test:
+    name: Test
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter pub get
+      - working-directory: ${{ inputs.working-directory }}
+        run: flutter test --no-pub
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: test
+    if: inputs.android-apk-source-run == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.android-demo-smoke && '[{"platform":"android","runner":"ubuntu-latest"}]' || '[{"platform":"android","runner":"ubuntu-latest"},{"platform":"ios","runner":"macos-15"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Generate the missing native host in CI
+        env:
+          TARGET: ${{ matrix.platform }}
+          PROJECT_NAME: ${{ inputs.project-name }}
+          ORGANIZATION: ${{ inputs.organization }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [[ ! -d "$TARGET" ]]; then
+            scratch="$(mktemp -d "$RUNNER_TEMP/flutter-host.XXXXXX")"
+            flutter create --no-pub --empty --platforms="$TARGET" \
+              --project-name="$PROJECT_NAME" --org="$ORGANIZATION" "$scratch"
+            cp -R "$scratch/$TARGET" "$TARGET"
+          fi
+          flutter pub get
+      - name: Apply the checked-in Android icon resources
+        if: matrix.platform == 'android' && inputs.android-resource-overlay != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RESOURCE_OVERLAY: ${{ inputs.android-resource-overlay }}
+        run: |
+          test -d "$RESOURCE_OVERLAY"
+          cp -R -- "$RESOURCE_OVERLAY"/. android/app/src/main/res/
+      - name: Build the demo
+        env:
+          TARGET: ${{ matrix.platform }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [[ "$TARGET" == android ]]; then
+            flutter build apk --debug --no-pub
+            test -s build/app/outputs/flutter-apk/app-debug.apk
+          else
+            flutter build ios --simulator --debug --no-codesign --no-pub
+            test -d build/ios/iphonesimulator/Runner.app
+          fi
+
+      - name: Save the installable Android demo
+        if: inputs.android-demo-smoke && matrix.platform == 'android'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: orvex-android-demo
+          path: ${{ inputs.working-directory }}/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+  android-smoke:
+    name: Android launch (existing APK)
+    needs: [test, build]
+    if: >-
+      ${{ !cancelled() && inputs.android-demo-smoke && needs.test.result == 'success' &&
+          (needs.build.result == 'success' ||
+           (inputs.android-apk-source-run != '' && needs.build.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check out app sources for APK provenance
+        if: inputs.android-apk-source-run != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the previous run built the same app sources
+        if: inputs.android-apk-source-run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.android-apk-source-run }}
+          APP_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          source_sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" --jq .head_sha)"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$APP_DIRECTORY" == . ]]; then APP_DIRECTORY=""; fi
+          source_tree="$(git rev-parse --verify "$source_sha:${APP_DIRECTORY%/}")"
+          current_tree="$(git rev-parse --verify "HEAD:${APP_DIRECTORY%/}")"
+          if [[ "$source_tree" != "$current_tree" ]]; then
+            echo "The reusable APK was built from different app sources." >&2
+            exit 1
+          fi
+          echo "App tree matches APK source run $SOURCE_RUN: $current_tree"
+      - name: Download the prior Android APK
+        if: inputs.android-apk-source-run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.android-apk-source-run }}
+          name: orvex-android-demo
+          path: ${{ runner.temp }}/orvex-apk
+      - name: Download the Android APK from this run
+        if: inputs.android-apk-source-run == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: orvex-android-demo
+          path: ${{ runner.temp }}/orvex-apk
+      - name: Free disk space for the Android emulator
+        run: |
+          df -h "$RUNNER_TEMP"
+          # Run only on a disposable GitHub-hosted runner.
+          sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h "$RUNNER_TEMP"
+      - name: Enable KVM for the Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Prepare the Android launch check
+        run: |
+          cat > "$RUNNER_TEMP/orvex-android-smoke.sh" <<'BASH'
+          set -euo pipefail
+          apk="$RUNNER_TEMP/orvex-apk/app-debug.apk"
+          test -s "$apk"
+          aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort | tail -n 1)"
+          test -n "$aapt"
+          package="$("$aapt" dump badging "$apk" | awk -F"'" '/^package: name=/{print $2}')"
+          test -n "$package"
+          adb install -r "$apk"
+          activity="$(adb shell cmd package resolve-activity --brief "$package" | tr -d '\r' | tail -n 1)"
+          [[ "$activity" == "$package/"* ]]
+          # am -W can time out on a busy emulator before the activity is drawn.
+          # Verify the launched process and focused activity instead of that timer.
+          adb logcat -b crash -c
+          adb shell am start -n "$activity"
+          is_foreground() {
+            local activities windows
+            activities="$(adb shell dumpsys activity activities)"
+            windows="$(adb shell dumpsys window displays)"
+            adb shell pidof "$package" >/dev/null &&
+              grep -E "mResumedActivity|topResumedActivity" <<< "$activities" | grep -F "$activity" >/dev/null &&
+              grep -E "mCurrentFocus" <<< "$windows" | grep -F "$package/" >/dev/null
+          }
+          diagnostics() {
+            local rc=$?
+            if [[ "$rc" != 0 ]]; then
+              adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" || true
+              adb shell dumpsys window displays | grep -E "mCurrentFocus|mFocusedApp" || true
+              adb logcat -b crash -d -t 100 || true
+            fi
+            adb exec-out screencap -p > "$RUNNER_TEMP/android-launch.png" || true
+            exit "$rc"
+          }
+          trap diagnostics EXIT
+          launched=0
+          for attempt in $(seq 1 30); do
+            if is_foreground; then
+              launched=1
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$launched" != 1 ]]; then
+            echo "The Android app did not become the focused activity within the launch window." >&2
+            exit 1
+          fi
+          sleep 5
+          is_foreground
+          crash_log="$(adb logcat -b crash -d)"
+          if grep -F "Process: $package," <<< "$crash_log"; then
+            printf '%s\n' "$crash_log" >&2
+            exit 1
+          fi
+          echo "Android launch verified: $activity owns window focus and survived the startup check."
+          BASH
+      - name: Install and launch the debug APK on Android
+        uses: reactivecircus/android-emulator-runner@1dcd0090116d15e7c562f8db72807de5e036a4ed # v2.34.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-boot-timeout: 360
+          script: bash "$RUNNER_TEMP/orvex-android-smoke.sh"
+      - name: Save the Android launch screenshot
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: orvex-android-launch
+          path: ${{ runner.temp }}/android-launch.png
+          if-no-files-found: ignore
+          retention-days: 7
